@@ -1,0 +1,86 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "menu_options": {
+          "cloud": "Accedi con l'account CallMe",
+          "manual": "Inserisci l'account SIP a mano"
+        }
+      },
+      "cloud": {
+        "title": "Account CallMe",
+        "data": {
+          "email": "Email",
+          "password": "Password"
+        }
+      },
+      "manual": {
+        "title": "Account SIP",
+        "description": "Serve la password oppure l'HA1.",
+        "data": {
+          "username": "Utente SIP",
+          "password": "Password",
+          "ha1": "HA1",
+          "sip_domain": "Dominio SIP"
+        }
+      },
+      "modules": {
+        "title": "Moduli",
+        "description": "Moduli trovati: {found}",
+        "data": {
+          "extra_macs": "Altri MAC (separati da virgola)"
+        }
+      }
+    },
+    "error": {
+      "invalid_auth": "Credenziali rifiutate",
+      "cannot_connect": "Connessione al server SIP fallita",
+      "cloud": "Il cloud Urmet non ha restituito l'account SIP: controlla email e password o usa l'inserimento manuale",
+      "invalid_mac": "MAC non valido",
+      "no_modules": "Nessun modulo: inserisci almeno un MAC"
+    },
+    "abort": {
+      "already_configured": "Già configurato",
+      "reauth_successful": "Credenziali aggiornate",
+      "unique_id_mismatch": "Account diverso da quello configurato"
+    }
+  },
+  "entity": {
+    "button": {
+      "door": {
+        "name": "Apri porta"
+      },
+      "gate": {
+        "name": "Apri cancello"
+      }
+    },
+    "event": {
+      "doorbell": {
+        "name": "Campanello",
+        "state_attributes": {
+          "event_type": {
+            "state": {
+              "ring": "Suonato",
+              "ring_end": "Fine chiamata"
+            }
+          }
+        }
+      }
+    },
+    "camera": {
+      "camera": {
+        "name": "Videocamera"
+      }
+    },
+    "sensor": {
+      "last_missed_call": {
+        "name": "Ultima chiamata persa"
+      }
+    },
+    "binary_sensor": {
+      "connection": {
+        "name": "Connessione CallMe"
+      }
+    }
+  }
+}

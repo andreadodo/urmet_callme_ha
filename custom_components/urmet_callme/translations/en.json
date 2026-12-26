@@ -1,0 +1,86 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "menu_options": {
+          "cloud": "Sign in with CallMe account",
+          "manual": "Enter SIP account manually"
+        }
+      },
+      "cloud": {
+        "title": "CallMe account",
+        "data": {
+          "email": "Email",
+          "password": "Password"
+        }
+      },
+      "manual": {
+        "title": "SIP account",
+        "description": "Provide the password or the HA1.",
+        "data": {
+          "username": "SIP user",
+          "password": "Password",
+          "ha1": "HA1",
+          "sip_domain": "SIP domain"
+        }
+      },
+      "modules": {
+        "title": "Modules",
+        "description": "Modules found: {found}",
+        "data": {
+          "extra_macs": "Extra MACs (comma separated)"
+        }
+      }
+    },
+    "error": {
+      "invalid_auth": "Invalid credentials",
+      "cannot_connect": "Cannot connect to SIP server",
+      "cloud": "Urmet cloud did not return the SIP account: check email and password or use manual entry",
+      "invalid_mac": "Invalid MAC",
+      "no_modules": "No module: enter at least one MAC"
+    },
+    "abort": {
+      "already_configured": "Already configured",
+      "reauth_successful": "Credentials updated",
+      "unique_id_mismatch": "Different account"
+    }
+  },
+  "entity": {
+    "button": {
+      "door": {
+        "name": "Open door"
+      },
+      "gate": {
+        "name": "Open gate"
+      }
+    },
+    "event": {
+      "doorbell": {
+        "name": "Doorbell",
+        "state_attributes": {
+          "event_type": {
+            "state": {
+              "ring": "Ring",
+              "ring_end": "Call ended"
+            }
+          }
+        }
+      }
+    },
+    "camera": {
+      "camera": {
+        "name": "Camera"
+      }
+    },
+    "sensor": {
+      "last_missed_call": {
+        "name": "Last missed call"
+      }
+    },
+    "binary_sensor": {
+      "connection": {
+        "name": "CallMe connection"
+      }
+    }
+  }
+}
