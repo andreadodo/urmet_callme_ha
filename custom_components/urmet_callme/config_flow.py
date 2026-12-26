@@ -4,6 +4,7 @@ import asyncio
 import logging
 import uuid
 
+import aiohttp
 import voluptuous as vol
 
 from homeassistant.config_entries import ConfigFlow
@@ -38,7 +39,8 @@ class CallMeConfigFlow(ConfigFlow, domain=DOMAIN):
         errors = {}
         if user_input:
             try:
-                session = async_create_clientsession(self.hass)
+                session = async_create_clientsession(self.hass,
+                                                     cookie_jar=aiohttp.DummyCookieJar())
                 user, password, realm = await fetch_sip_account(
                     session, user_input[CONF_EMAIL], user_input[CONF_PASSWORD])
                 return await self._connect(user, make_ha1(user, realm, password), realm)
@@ -47,7 +49,7 @@ class CallMeConfigFlow(ConfigFlow, domain=DOMAIN):
             except CloudError as err:
                 _LOGGER.warning("Cloud Urmet: %s", err)
                 errors["base"] = "cloud"
-            except (SipError, OSError, asyncio.TimeoutError) as err:
+            except (SipError, OSError, asyncio.TimeoutError, aiohttp.ClientError) as err:
                 _LOGGER.warning("Connessione fallita: %s", err)
                 errors["base"] = "cannot_connect"
         return self.async_show_form(step_id="cloud", errors=errors, data_schema=vol.Schema({

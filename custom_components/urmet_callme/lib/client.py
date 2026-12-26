@@ -8,12 +8,14 @@ import re
 import time
 from dataclasses import dataclass, field
 
-from .media import SUITE, MediaSession, h264_to_jpeg, parse_sdp, receive_keyframe
+from .media import SUITE, MediaSession, parse_sdp, stream_video
 from .sip import ALLOW, Dialog, Message, SipClient, SipError, tag_of, token, uri_of, user_of
 
 _LOGGER = logging.getLogger(__name__)
 
-DOOR, GATE = "1", "2"
+DOOR, GATE, NEXT_CAMERA = "1", "2", "3"
+MAIN, STAIRS = 0, 1          # posti esterni: l'autoaccensione parte sempre dal principale
+VIEW_SECONDS = 60
 _MAC_USER = re.compile(r"^(?:[0-9A-Fa-f]{2}_){5}[0-9A-Fa-f]{2}$")
 
 
@@ -40,6 +42,19 @@ class Ring:
     answered: bool = False
 
 
+@dataclass
+class Call:
+    """Chiamata attiva con un modulo."""
+    mac: str
+    dialog: Dialog
+    media: MediaSession
+    panel: int | None           # None: risposta a uno squillo, posto esterno ignoto
+    ready_at: float = 0.0
+    deadline: float = 0.0
+    frame: bytes | None = None
+    tasks: list = field(default_factory=list)
+
+
 class CallMeClient:
     def __init__(self, sip: SipClient, modules: dict[str, str] | None = None,
                  ffmpeg: str = "ffmpeg") -> None:
@@ -49,6 +64,9 @@ class CallMeClient:
         self.listeners: list = []                 # callback(evento, mac, dati)
         self._lock = asyncio.Lock()               # una sola chiamata per volta
         self._periodic: asyncio.Task | None = None
+        self.call: Call | None = None
+        self.last_frames: dict[str, bytes] = {}
+        self._closed_at = 0.0
         sip.on_request = self._on_request
         sip.on_state = lambda up: self._emit("connection", None, {"connected": up})
 
@@ -81,6 +99,7 @@ class CallMeClient:
     async def stop(self) -> None:
         if self._periodic:
             self._periodic.cancel()
+        await self.close_view()
         await self.sip.stop()
 
     # ---- messaggi ------------------------------------------------------
@@ -195,51 +214,185 @@ class CallMeClient:
         session.punch(offer)
         return dialog
 
-    async def open(self, mac: str, digit: str = DOOR) -> None:
-        """Apre porta ('1') o cancello ('2'). Se sta suonando risponde alla chiamata."""
-        mac = normalize_mac(mac)
-        async with self._lock:
-            session = MediaSession()
-            dialog = None
-            try:
-                if ring := self.ringing(mac):
-                    dialog = await self._answer(ring, session)
-                    self.rings.pop(dialog.call_id, None)
-                    self._emit("ring_end", mac, {"answered_elsewhere": False})
-                else:
-                    dialog, _ = await self._dial(mac, session)
-                await asyncio.sleep(1.5)
-                if dialog.ended.is_set():
-                    raise SipError("il modulo ha chiuso la chiamata prima del comando")
-                status = await self.sip.in_dialog(
-                    dialog, "INFO", f"Signal={digit}\r\nDuration=250\r\n".encode(),
-                    "application/dtmf-relay", [("mac", mac)])
-                if status != 200:
-                    raise SipError(f"comando rifiutato ({status})")
-                await asyncio.sleep(1)
-                self._emit("opened", mac, {"digit": digit})
-            finally:
-                if dialog:
-                    await self.sip.hangup(dialog)
-                session.close()
+    # ---- chiamata attiva (usare con self._lock) ------------------------
 
-    async def snapshot(self, mac: str, timeout: float = 10) -> bytes | None:
-        """Autoaccensione, un fotogramma, chiusura. None se non disponibile."""
-        mac = normalize_mac(mac)
-        if self.rings or self._lock.locked():
-            return None                      # non disturbare una chiamata in corso
-        async with self._lock:
-            session = MediaSession()
-            dialog = None
+    async def _start(self, mac: str, ring: Ring | None = None) -> Call:
+        loop = asyncio.get_running_loop()
+        media = MediaSession()
+        try:
+            if ring:
+                dialog = await self._answer(ring, media)
+                self.rings.pop(dialog.call_id, None)
+                self._emit("ring_end", mac, {"answered_elsewhere": False})
+                remote = parse_sdp(ring.invite.body.decode(errors="replace"))
+            else:
+                for attempt in range(3):
+                    try:
+                        dialog, remote = await self._dial(mac, media)
+                        break
+                    except SipError:
+                        # appena chiusa una chiamata il modulo può essere ancora occupato
+                        if attempt == 2 or loop.time() - self._closed_at > 5:
+                            raise
+                        media.close()
+                        media = MediaSession()
+                        await asyncio.sleep(1)
+        except BaseException:
+            media.close()
+            raise
+        call = self.call = Call(mac, dialog, media, None if ring else MAIN,
+                                ready_at=loop.time() + 1.5, deadline=loop.time() + VIEW_SECONDS)
+        video = next((m for m in remote if m.kind == "video" and m.port and SUITE in m.crypto), None)
+        if video:
+            def on_frame(jpeg: bytes) -> None:
+                call.frame = self.last_frames[mac] = jpeg
+
+            call.tasks.append(self.sip.spawn(
+                stream_video(media, video.crypto[SUITE][1], self.ffmpeg, on_frame)))
+        call.tasks.append(self.sip.spawn(self._watch(call)))
+        self._emit("view", mac)
+        return call
+
+    async def _watch(self, call: Call) -> None:
+        """Chiude quando scade il tempo o quando chiude il modulo."""
+        loop = asyncio.get_running_loop()
+        while not call.dialog.ended.is_set() and (left := call.deadline - loop.time()) > 0:
             try:
-                dialog, remote = await self._dial(mac, session)
-                video = next((m for m in remote if m.kind == "video" and m.port
-                              and SUITE in m.crypto), None)
-                if not video:
-                    raise SipError("il modulo non ha offerto video")
-                data = await receive_keyframe(session, video.crypto[SUITE][1], timeout)
+                await asyncio.wait_for(call.dialog.ended.wait(), min(left, 1))
+            except asyncio.TimeoutError:
+                pass
+        async with self._lock:
+            await self._end(call)
+
+    async def _end(self, call: Call) -> None:
+        if self.call is not call:
+            return
+        self.call = None
+        for task in call.tasks:
+            if task is not asyncio.current_task():
+                task.cancel()
+        try:
+            await self.sip.hangup(call.dialog)
+        finally:
+            call.media.close()
+            self._closed_at = asyncio.get_running_loop().time()
+            self._emit("view", call.mac)
+
+    async def _release_ring(self, mac: str) -> None:
+        """Risponde e chiude subito, per poter richiamare partendo dal principale."""
+        if ring := self.ringing(mac):
+            await self._end(await self._start(mac, ring))
+
+    async def _send(self, call: Call, digit: str) -> None:
+        loop = asyncio.get_running_loop()
+        await asyncio.sleep(max(0, call.ready_at - loop.time()))
+        if call.dialog.ended.is_set():
+            raise SipError("il modulo ha chiuso la chiamata prima del comando")
+        status = await self.sip.in_dialog(
+            call.dialog, "INFO", f"Signal={digit}\r\nDuration=250\r\n".encode(),
+            "application/dtmf-relay", [("mac", call.mac)])
+        if status != 200:
+            raise SipError(f"comando rifiutato ({status})")
+        call.ready_at = loop.time() + 1.5
+        call.deadline = loop.time() + VIEW_SECONDS
+
+    async def _select(self, mac: str, panel: int) -> tuple[Call, bool]:
+        """Porta la chiamata sul posto esterno richiesto. Il bool dice se è nuova."""
+        call, new = self.call, False
+        if call and (call.mac != mac or call.panel is None):
+            await self._end(call)
+            call = None
+        if not call:
+            await self._release_ring(mac)
+            call, new = await self._start(mac), True
+        if call.panel != panel:
+            try:
+                await self._send(call, NEXT_CAMERA)
+            except BaseException:
+                await self._end(call)
+                raise
+            call.panel = panel
+            self._emit("view", mac)
+        return call, new
+
+    # ---- comandi -------------------------------------------------------
+
+    async def view(self, mac: str, panel: int) -> None:
+        """Autoaccensione sul posto esterno scelto."""
+        async with self._lock:
+            await self._select(normalize_mac(mac), panel)
+
+    async def view_caller(self, mac: str) -> None:
+        """Risponde allo squillo in corso e mostra chi ha suonato."""
+        mac = normalize_mac(mac)
+        async with self._lock:
+            if not (ring := self.ringing(mac)):
+                raise SipError("nessuno sta suonando")
+            if self.call:
+                await self._end(self.call)
+            await self._start(mac, ring)
+
+    async def next_camera(self, mac: str) -> None:
+        mac = normalize_mac(mac)
+        async with self._lock:
+            if not self.call or self.call.mac != mac:
+                raise SipError("nessuna videochiamata attiva")
+            await self._send(self.call, NEXT_CAMERA)
+            if self.call.panel is not None:
+                self.call.panel = STAIRS if self.call.panel == MAIN else MAIN
+            self._emit("view", mac)
+
+    async def open_panel(self, mac: str, panel: int) -> None:
+        """Apre il cancello principale o della scala, anche se sta suonando."""
+        mac = normalize_mac(mac)
+        async with self._lock:
+            call, new = await self._select(mac, panel)
+            try:
+                await self._send(call, DOOR)
+                self._emit("opened", mac, {"panel": panel})
+                await asyncio.sleep(1)
             finally:
-                if dialog:
-                    await self.sip.hangup(dialog)
-                session.close()
-        return await h264_to_jpeg(data, self.ffmpeg) if data else None
+                if new:
+                    await self._end(call)
+
+    async def open_caller(self, mac: str, digit: str = DOOR) -> None:
+        """Apre a chi ha suonato (o nella videochiamata aperta rispondendo)."""
+        mac = normalize_mac(mac)
+        async with self._lock:
+            call, new = self.call, False
+            if not (call and call.mac == mac and call.panel is None):
+                if not (ring := self.ringing(mac)):
+                    raise SipError("nessuno sta suonando")
+                if call:
+                    await self._end(call)
+                call, new = await self._start(mac, ring), True
+            try:
+                await self._send(call, digit)
+                self._emit("opened", mac, {"panel": None})
+                await asyncio.sleep(1)
+            finally:
+                if new:
+                    await self._end(call)
+
+    async def command(self, mac: str, digit: str) -> None:
+        """Comando generico (es. '2') nella chiamata attiva o in una nuova."""
+        mac = normalize_mac(mac)
+        if self.ringing(mac):
+            return await self.open_caller(mac, digit)
+        async with self._lock:
+            call, new = self.call, False
+            if not call or call.mac != mac:
+                if call:
+                    await self._end(call)
+                call, new = await self._start(mac), True
+            try:
+                await self._send(call, digit)
+                await asyncio.sleep(1)
+            finally:
+                if new:
+                    await self._end(call)
+
+    async def close_view(self) -> None:
+        async with self._lock:
+            if self.call:
+                await self._end(self.call)

@@ -3,10 +3,12 @@
   "name": "Urmet CallMe",
   "codeowners": [],
   "config_flow": true,
-  "dependencies": ["ffmpeg"],
+  "dependencies": [
+    "ffmpeg"
+  ],
   "documentation": "https://www.home-assistant.io/",
   "integration_type": "hub",
   "iot_class": "cloud_push",
   "requirements": [],
-  "version": "0.1.0"
+  "version": "0.2.0"
 }

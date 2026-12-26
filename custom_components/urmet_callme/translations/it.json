@@ -48,10 +48,31 @@
   "entity": {
     "button": {
       "door": {
-        "name": "Apri porta"
+        "name": "Apri cancello principale"
+      },
+      "door_stairs": {
+        "name": "Apri cancello scala"
+      },
+      "open_caller": {
+        "name": "Apri a chi suona"
+      },
+      "view_main": {
+        "name": "Guarda cancello principale"
+      },
+      "view_stairs": {
+        "name": "Guarda cancello scala"
+      },
+      "view_caller": {
+        "name": "Guarda chi suona"
+      },
+      "next_camera": {
+        "name": "Cambia cancello"
+      },
+      "hangup": {
+        "name": "Chiudi videochiamata"
       },
       "gate": {
-        "name": "Apri cancello"
+        "name": "Comando 2"
       }
     },
     "event": {
@@ -68,13 +89,22 @@
       }
     },
     "camera": {
-      "camera": {
+      "video": {
         "name": "Videocamera"
       }
     },
     "sensor": {
       "last_missed_call": {
         "name": "Ultima chiamata persa"
+      },
+      "view_state": {
+        "name": "Inquadratura",
+        "state": {
+          "off": "Spenta",
+          "main": "Cancello principale",
+          "stairs": "Cancello scala",
+          "caller": "Chi suona"
+        }
       }
     },
     "binary_sensor": {

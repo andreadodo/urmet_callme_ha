@@ -3,8 +3,8 @@
 
   python callme_cli.py --user cfwXXXX --ulinphonerc .ulinphonerc list
   python callme_cli.py --user cfwXXXX --ask-password listen
-  python callme_cli.py ... open 00:1E:E0:AA:BB:CC [--gate]
-  python callme_cli.py ... snapshot 00:1E:E0:AA:BB:CC foto.jpg
+  python callme_cli.py ... open 00:1E:E0:AA:BB:CC [--stairs]
+  python callme_cli.py ... snapshot 00:1E:E0:AA:BB:CC foto.jpg [--stairs]
 """
 import argparse
 import asyncio
@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "custom_components" / "urmet_callme"))
-from lib.client import DOOR, GATE, CallMeClient  # noqa: E402
+from lib.client import MAIN, STAIRS, CallMeClient  # noqa: E402
 from lib.sip import SipClient, make_ha1  # noqa: E402
 
 
@@ -42,10 +42,11 @@ async def main() -> None:
     sub.add_parser("listen")
     o = sub.add_parser("open")
     o.add_argument("mac")
-    o.add_argument("--gate", action="store_true")
+    o.add_argument("--stairs", action="store_true")
     s = sub.add_parser("snapshot")
     s.add_argument("mac")
     s.add_argument("output")
+    s.add_argument("--stairs", action="store_true")
     args = p.parse_args()
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.WARNING)
 
@@ -65,13 +66,14 @@ async def main() -> None:
             print("In ascolto: suona il campanello (Ctrl+C per uscire)")
             await asyncio.Event().wait()
         elif args.cmd == "open":
-            await client.open(args.mac, GATE if args.gate else DOOR)
+            await client.open_panel(args.mac, STAIRS if args.stairs else MAIN)
             print("comando accettato dal modulo")
         else:
-            image = await client.snapshot(args.mac)
-            if not image:
+            await client.view(args.mac, STAIRS if args.stairs else MAIN)
+            await asyncio.sleep(6)
+            if not (client.call and client.call.frame):
                 sys.exit("nessun fotogramma ricevuto")
-            Path(args.output).write_bytes(image)
+            Path(args.output).write_bytes(client.call.frame)
             print("salvato", args.output)
     finally:
         await client.stop()

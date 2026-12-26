@@ -48,10 +48,31 @@
   "entity": {
     "button": {
       "door": {
-        "name": "Open door"
+        "name": "Open main gate"
+      },
+      "door_stairs": {
+        "name": "Open stairway gate"
+      },
+      "open_caller": {
+        "name": "Open for caller"
+      },
+      "view_main": {
+        "name": "View main gate"
+      },
+      "view_stairs": {
+        "name": "View stairway gate"
+      },
+      "view_caller": {
+        "name": "View caller"
+      },
+      "next_camera": {
+        "name": "Switch gate"
+      },
+      "hangup": {
+        "name": "End video call"
       },
       "gate": {
-        "name": "Open gate"
+        "name": "Command 2"
       }
     },
     "event": {
@@ -68,13 +89,22 @@
       }
     },
     "camera": {
-      "camera": {
+      "video": {
         "name": "Camera"
       }
     },
     "sensor": {
       "last_missed_call": {
         "name": "Last missed call"
+      },
+      "view_state": {
+        "name": "View",
+        "state": {
+          "off": "Off",
+          "main": "Main gate",
+          "stairs": "Stairway gate",
+          "caller": "Caller"
+        }
       }
     },
     "binary_sensor": {

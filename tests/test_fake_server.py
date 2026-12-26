@@ -13,7 +13,7 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "custom_components" / "urmet_callme"))
-from lib.client import CallMeClient  # noqa: E402
+from lib.client import MAIN, STAIRS, CallMeClient  # noqa: E402
 from lib.cloud import _STATIC_KEY, parse_sip_data  # noqa: E402
 from lib.media import SUITE, new_key, parse_sdp  # noqa: E402
 from lib.sip import AuthError, SipClient, build, make_ha1, md5, read_message  # noqa: E402
@@ -36,6 +36,10 @@ class Server:
                 await self.on(msg)
         except (ConnectionError, asyncio.IncompleteReadError, ssl.SSLError):
             pass
+
+    def stop_video(self):
+        if self.ffmpeg:
+            self.ffmpeg.kill()
 
     def send(self, data):
         self.writer.write(data)
@@ -87,9 +91,10 @@ class Server:
             self.reply(m, 200, [("Contact", f"<sip:{MACU}@192.0.2.1:5000;transport=tls>"),
                                 ("Record-Route", "<sips:a.example;lr>, <sip:b.example;lr>"),
                                 ("Content-Type", "application/sdp")], sdp.encode())
+            self.stop_video()
             self.ffmpeg = subprocess.Popen(
                 ["ffmpeg", "-loglevel", "error", "-re", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=10",
-                 "-t", "8", "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-g", "10",
+                 "-t", "30", "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-g", "10",
                  "-bsf:v", "dump_extra", "-payload_type", "97", "-f", "rtp",
                  "-srtp_out_suite", SUITE, "-srtp_out_params", key,
                  f"srtp://127.0.0.1:{video.port}?pkt_size=600"], stdout=subprocess.DEVNULL)
@@ -165,33 +170,82 @@ async def main():
         assert ("ring_end", MAC, {"answered_elsewhere": True}) in events
         print("ok  campanello / annullamento")
 
-        # apertura con chiamata uscente
-        await client.open(MAC)
-        fake.ffmpeg.kill()
-        info = requests("INFO")[-1]
-        assert info[3] == "Signal=1\r\nDuration=250\r\n" and "192.0.2.1:5000" in info[2]
-        assert info[4].all("route") == ["<sip:b.example;lr>", "<sips:a.example;lr>"]
-        assert requests("BYE") and acks
-        print("ok  apriporta (INVITE, ACK, INFO, BYE)")
+        def digits():
+            return [r[3].split()[0][-1] for r in requests("INFO")]
 
-        # apertura mentre suona: deve rispondere alla chiamata
+        # cancello principale: 1
+        log.clear()
+        await client.open_panel(MAC, MAIN)
+        fake.stop_video()
+        info = requests("INFO")[-1]
+        assert digits() == ["1"] and "192.0.2.1:5000" in info[2]
+        assert info[4].all("route") == ["<sip:b.example;lr>", "<sips:a.example;lr>"]
+        assert requests("BYE") and acks and client.call is None
+        print("ok  apri cancello principale")
+
+        # cancello scala: 3 poi 1
+        log.clear()
+        await client.open_panel(MAC, STAIRS)
+        fake.stop_video()
+        assert digits() == ["3", "1"] and len(requests("BYE")) == 1
+        print("ok  apri cancello scala (3, 1)")
+
+        # videochiamata dal vivo, cambio telecamera, apertura dentro la chiamata
+        log.clear()
+        await client.view(MAC, MAIN)
+        await asyncio.sleep(3)
+        first = client.call.frame
+        assert first and first[:2] == b"\xff\xd8" and first[-2:] == b"\xff\xd9"
+        await asyncio.sleep(1)
+        assert client.call.frame != first
+        print(f"ok  video dal vivo ({len(client.call.frame)} byte per fotogramma)")
+        await client.next_camera(MAC)
+        assert client.call.panel == STAIRS
+        await client.open_panel(MAC, STAIRS)
+        await client.open_panel(MAC, MAIN)
+        assert digits() == ["3", "1", "3", "1"] and len(requests("INVITE")) == 1
+        assert client.call and not requests("BYE")
+        await client.close_view()
+        fake.stop_video()
+        assert client.call is None and requests("BYE") and client.last_frames[MAC]
+        print("ok  cambio telecamera e apertura senza richiamare")
+
+        # il modulo chiude la chiamata
+        await client.view(MAC, MAIN)
+        did = client.call.dialog.call_id
+        fake.send(build(f"BYE sip:{USER}@x SIP/2.0", [("Via", "SIP/2.0/TLS fake;branch=z9hG4bK.bye"),
+                  ("From", "<sip:m@x>;tag=srv"), ("To", "<sip:a@x>"), ("Call-ID", did), ("CSeq", "1 BYE")]))
+        await asyncio.sleep(0.5)
+        fake.stop_video()
+        assert client.call is None
+        print("ok  chiusura da parte del modulo")
+
+        async def ack(headers):
+            await asyncio.sleep(0.3)
+            fake.send(build(f"ACK sip:{USER}@x SIP/2.0", [*headers[:5], ("CSeq", "21 ACK")]))
+
+        # squillo: apri a chi suona (solo 1, nessuna nuova chiamata)
         log.clear()
         h = fake.ring("ring2")
         await asyncio.sleep(0.2)
-        task = asyncio.create_task(client.open(MAC, "2"))
-        await asyncio.sleep(0.3)
+        task = asyncio.create_task(client.open_caller(MAC))
+        await ack(h)
+        await task
         final = responses("21 INVITE")[-1]
         assert final[1] == 200 and "a=recvonly" in final[3] and SUITE in final[3]
-        fake.send(build(f"ACK sip:{USER}@x SIP/2.0", [*h[:5], ("CSeq", "21 ACK")]))
-        await task
-        assert not requests("INVITE") and requests("INFO")[0][3].startswith("Signal=2")
-        print("ok  apriporta durante lo squillo")
+        assert not requests("INVITE") and digits() == ["1"]
+        print("ok  apri a chi suona")
 
-        # fermo immagine: SRTP cifrato da ffmpeg, decifrato da noi
-        image = await client.snapshot(MAC)
-        fake.ffmpeg.kill()
-        assert image and image[:2] == b"\xff\xd8"
-        print(f"ok  fermo immagine ({len(image)} byte JPEG)")
+        # squillo + cancello scala: risponde, chiude, richiama, 3, 1
+        log.clear()
+        h = fake.ring("ring3")
+        await asyncio.sleep(0.2)
+        task = asyncio.create_task(client.open_panel(MAC, STAIRS))
+        await ack(h)
+        await task
+        fake.stop_video()
+        assert len(requests("INVITE")) >= 1 and digits() == ["3", "1"] and len(requests("BYE")) == 2
+        print("ok  apri cancello scala mentre suona")
 
         await client.stop()
         assert requests("REGISTER")[-1][4].header("expires") == "0"
@@ -208,4 +262,4 @@ async def main():
     print("ok  decodifica dati cloud")
 
 
-asyncio.run(asyncio.wait_for(main(), 90))
+asyncio.run(asyncio.wait_for(main(), 150))

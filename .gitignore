@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+# dati personali: mai nel repository
+*ulinphonerc*
+*.log
+*.db
+*.xml
+*.tgz
+*.zip
+*.apk
+*.jpg
+*.pem
+secrets.yaml

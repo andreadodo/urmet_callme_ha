@@ -41,6 +41,12 @@ class Srtp:
     def _crypt(self, ssrc: int, index: int, data: bytes) -> bytes:
         return _aes_ctr(self.key, (self.salt << 16) ^ (ssrc << 64) ^ (index << 16), data)
 
+    def encrypt(self, header: bytes, seq: int, ssrc: int, payload: bytes, roc: int = 0) -> bytes:
+        """Cifra un pacchetto RTP (header di 12 byte, senza estensioni)."""
+        body = header + self._crypt(ssrc, (roc << 16) | seq, payload)
+        tag = hmac.new(self.auth, body + struct.pack("!I", roc), hashlib.sha1).digest()[:10]
+        return body + tag
+
     def decrypt(self, packet: bytes) -> tuple[int, bool, int, int, bytes] | None:
         """Ritorna (indice, marker, payload type, ssrc, payload) o None."""
         if len(packet) < 22 or packet[0] >> 6 != 2:
@@ -124,7 +130,7 @@ class MediaSession:
     def __init__(self) -> None:
         self.socks: dict[str, tuple[_Udp, _Udp]] = {}
         self.keys = {"audio": new_key(), "video": new_key()}
-        self._punch: asyncio.Task | None = None
+        self._tasks: list[asyncio.Task] = []
 
     async def open(self, local_ip: str) -> None:
         loop = asyncio.get_running_loop()
@@ -163,8 +169,8 @@ class MediaSession:
         return "\r\n".join(lines) + "\r\n"
 
     def punch(self, remote: list[Media]) -> None:
-        """STUN binding indication periodiche: aprono NAT e relay, come fa l'app."""
-        async def run() -> None:
+        """STUN periodici (come l'app) e audio muto: senza RTP il modulo chiude la chiamata."""
+        async def stun() -> None:
             while True:
                 for media in remote:
                     if media.port and media.kind in self.socks:
@@ -172,11 +178,30 @@ class MediaSession:
                             packet = struct.pack("!HHI", 0x0011, 0, 0x2112A442) + os.urandom(12)
                             proto.transport.sendto(packet, (media.host, media.port + i))
                 await asyncio.sleep(0.5)
-        self._punch = asyncio.create_task(run())
+
+        async def silence(media: Media, payload_type: int) -> None:
+            srtp = Srtp(self.keys["audio"])
+            ssrc = int.from_bytes(os.urandom(4), "big")
+            data = bytes([0xD5 if payload_type == 8 else 0xFF]) * 160
+            transport = self.socks["audio"][0].transport
+            count = 0
+            while True:
+                seq, roc = count & 0xFFFF, count >> 16
+                header = struct.pack("!BBHII", 0x80, payload_type, seq,
+                                     (count * 160) & 0xFFFFFFFF, ssrc)
+                transport.sendto(srtp.encrypt(header, seq, ssrc, data, roc), (media.host, media.port))
+                count += 1
+                await asyncio.sleep(0.02)
+
+        self._tasks.append(asyncio.create_task(stun()))
+        for media in remote:
+            payload = next((p for p in media.payloads if p in (8, 0)), None)
+            if media.kind == "audio" and media.port and payload is not None and SUITE in media.crypto:
+                self._tasks.append(asyncio.create_task(silence(media, payload)))
 
     def close(self) -> None:
-        if self._punch:
-            self._punch.cancel()
+        for task in self._tasks:
+            task.cancel()
         for pair in self.socks.values():
             for proto in pair:
                 proto.transport.close()
@@ -245,40 +270,45 @@ class H264Assembler:
         self.out += START_CODE + nal
 
 
-async def receive_keyframe(session: MediaSession, key: str, timeout: float) -> bytes | None:
-    srtp, assembler = Srtp(key), H264Assembler()
-    queue = session.socks["video"][0].queue
-    loop = asyncio.get_running_loop()
-    deadline, ssrc = loop.time() + timeout, None
-    while (left := deadline - loop.time()) > 0:
-        try:
-            packet = await asyncio.wait_for(queue.get(), left)
-        except asyncio.TimeoutError:
-            break
-        if len(packet) > 1 and 72 <= packet[1] & 0x7F <= 76:
-            continue                          # RTCP multiplexato
-        decoded = srtp.decrypt(packet)
-        if not decoded:
-            continue
-        index, marker, _, source, payload = decoded
-        ssrc = source if ssrc is None else ssrc
-        if source == ssrc and assembler.add(index, marker, payload):
-            return bytes(assembler.out)
-    return None
-
-
-async def h264_to_jpeg(data: bytes, ffmpeg: str = "ffmpeg") -> bytes | None:
+async def stream_video(session: MediaSession, key: str, ffmpeg: str, on_frame) -> None:
+    """SRTP H.264 -> fotogrammi JPEG, finché il task non viene annullato."""
     proc = await asyncio.create_subprocess_exec(
-        ffmpeg, "-loglevel", "error", "-f", "h264", "-i", "pipe:0", "-frames:v", "1",
-        "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
+        ffmpeg, "-loglevel", "error", "-fflags", "nobuffer", "-flags", "low_delay",
+        "-probesize", "32", "-analyzeduration", "0", "-threads", "1", "-f", "h264", "-i", "pipe:0",
+        "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "5", "-flush_packets", "1", "pipe:1",
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE)
+        stderr=asyncio.subprocess.DEVNULL)
+
+    async def read() -> None:
+        buffer = bytearray()
+        while chunk := await proc.stdout.read(65536):
+            buffer += chunk
+            while (end := buffer.find(b"\xff\xd9")) >= 0:
+                on_frame(bytes(buffer[:end + 2]))
+                del buffer[:end + 2]
+
+    reader = asyncio.create_task(read())
     try:
-        out, err = await asyncio.wait_for(proc.communicate(data), 10)
-    except asyncio.TimeoutError:
-        proc.kill()
+        srtp, assembler, ssrc = Srtp(key), H264Assembler(), None
+        queue = session.socks["video"][0].queue
+        while True:
+            packet = await queue.get()
+            if len(packet) > 1 and 72 <= packet[1] & 0x7F <= 76:
+                continue                      # RTCP multiplexato
+            if not (decoded := srtp.decrypt(packet)):
+                continue
+            index, marker, _, source, payload = decoded
+            if source != ssrc:                # nuovo flusso (es. cambio telecamera)
+                ssrc, assembler = source, H264Assembler()
+            assembler.add(index, marker, payload)
+            if assembler.out:
+                proc.stdin.write(bytes(assembler.out))
+                assembler.out.clear()
+                await proc.stdin.drain()
+    except (BrokenPipeError, ConnectionResetError):
+        _LOGGER.warning("ffmpeg si è chiuso durante il video")
+    finally:
+        reader.cancel()
+        if proc.returncode is None:
+            proc.kill()
         await proc.wait()
-        return None
-    if not out:
-        _LOGGER.warning("ffmpeg non ha prodotto immagini: %s", err.decode(errors="replace")[-300:])
-    return out or None
