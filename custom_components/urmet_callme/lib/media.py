@@ -165,11 +165,13 @@ class MediaSession:
                       f"a=crypto:{tag} {SUITE} inline:{self.keys[media.kind]}"]
             if media.kind == "video":
                 lines += [f"a=rtpmap:{payloads[0]} H264/90000",
-                          f"a=fmtp:{payloads[0]} profile-level-id=42801F", "a=recvonly"]
+                          f"a=fmtp:{payloads[0]} profile-level-id=42801F"]
+                if offer:
+                    lines.append("a=recvonly")
         return "\r\n".join(lines) + "\r\n"
 
     def punch(self, remote: list[Media]) -> None:
-        """STUN periodici (come l'app) e audio muto: senza RTP il modulo chiude la chiamata."""
+        """STUN, audio muto e piccoli pacchetti video, per aprire il percorso nel relay."""
         async def stun() -> None:
             while True:
                 for media in remote:
@@ -193,8 +195,26 @@ class MediaSession:
                 count += 1
                 await asyncio.sleep(0.02)
 
+        async def video_keepalive(media: Media, payload_type: int) -> None:
+            srtp = Srtp(self.keys["video"])
+            ssrc = int.from_bytes(os.urandom(4), "big")
+            transport = self.socks["video"][0].transport
+            count = 0
+            while True:
+                seq, roc = count & 0xFFFF, count >> 16
+                header = struct.pack("!BBHII", 0x80, 0x80 | payload_type, seq,
+                                     (count * 18000) & 0xFFFFFFFF, ssrc)
+                # access unit delimiter: un NAL vuoto, non contiene immagini
+                transport.sendto(srtp.encrypt(header, seq, ssrc, b"\x09\x10", roc),
+                                 (media.host, media.port))
+                count += 1
+                await asyncio.sleep(0.2)
+
         self._tasks.append(asyncio.create_task(stun()))
         for media in remote:
+            if (media.kind == "video" and media.port and media.payloads and SUITE in media.crypto
+                    and "video" in self.socks):
+                self._tasks.append(asyncio.create_task(video_keepalive(media, media.payloads[0])))
             payload = next((p for p in media.payloads if p in (8, 0)), None)
             if media.kind == "audio" and media.port and payload is not None and SUITE in media.crypto:
                 self._tasks.append(asyncio.create_task(silence(media, payload)))
@@ -270,14 +290,24 @@ class H264Assembler:
         self.out += START_CODE + nal
 
 
-async def stream_video(session: MediaSession, key: str, ffmpeg: str, on_frame) -> None:
+@dataclass
+class VideoStats:
+    packets: int = 0      # datagrammi ricevuti
+    decrypted: int = 0    # RTP autenticati
+    frames: int = 0       # JPEG prodotti
+
+
+async def stream_video(session: MediaSession, key: str, ffmpeg: str, on_frame,
+                       stats: VideoStats, started: asyncio.Event) -> None:
     """SRTP H.264 -> fotogrammi JPEG, finché il task non viene annullato."""
+    # niente "-fflags nobuffer": butta i pacchetti letti durante l'analisi, cioè l'unico
+    # fotogramma chiave iniziale, e l'immagine non compare mai
     proc = await asyncio.create_subprocess_exec(
-        ffmpeg, "-loglevel", "error", "-fflags", "nobuffer", "-flags", "low_delay",
+        ffmpeg, "-loglevel", "error", "-flags", "low_delay",
         "-probesize", "32", "-analyzeduration", "0", "-threads", "1", "-f", "h264", "-i", "pipe:0",
-        "-f", "image2pipe", "-vcodec", "mjpeg", "-q:v", "5", "-flush_packets", "1", "pipe:1",
+        "-f", "image2pipe", "-vcodec", "mjpeg", "-pix_fmt", "yuvj420p", "-q:v", "5", "-flush_packets", "1", "pipe:1",
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL)
+        stderr=asyncio.subprocess.PIPE)
 
     async def read() -> None:
         buffer = bytearray()
@@ -287,7 +317,15 @@ async def stream_video(session: MediaSession, key: str, ffmpeg: str, on_frame) -
                 on_frame(bytes(buffer[:end + 2]))
                 del buffer[:end + 2]
 
+    errors: list[str] = []
+
+    async def read_errors() -> None:
+        while line := await proc.stderr.readline():
+            errors.append(line.decode(errors="replace").strip())
+            del errors[:-5]
+
     reader = asyncio.create_task(read())
+    error_reader = asyncio.create_task(read_errors())
     try:
         srtp, assembler, ssrc = Srtp(key), H264Assembler(), None
         queue = session.socks["video"][0].queue
@@ -295,8 +333,11 @@ async def stream_video(session: MediaSession, key: str, ffmpeg: str, on_frame) -
             packet = await queue.get()
             if len(packet) > 1 and 72 <= packet[1] & 0x7F <= 76:
                 continue                      # RTCP multiplexato
+            stats.packets += 1
             if not (decoded := srtp.decrypt(packet)):
                 continue
+            stats.decrypted += 1
+            started.set()
             index, marker, _, source, payload = decoded
             if source != ssrc:                # nuovo flusso (es. cambio telecamera)
                 ssrc, assembler = source, H264Assembler()
@@ -309,6 +350,9 @@ async def stream_video(session: MediaSession, key: str, ffmpeg: str, on_frame) -
         _LOGGER.warning("ffmpeg si è chiuso durante il video")
     finally:
         reader.cancel()
+        error_reader.cancel()
+        if errors and not stats.frames:
+            _LOGGER.warning("ffmpeg: %s", " | ".join(errors))
         if proc.returncode is None:
             proc.kill()
         await proc.wait()

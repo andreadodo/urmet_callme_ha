@@ -35,7 +35,7 @@
     "error": {
       "invalid_auth": "Invalid credentials",
       "cannot_connect": "Cannot connect to SIP server",
-      "cloud": "Urmet cloud did not return the SIP account: check email and password or use manual entry",
+      "cloud": "Urmet cloud did not return the SIP account: {detail}",
       "invalid_mac": "Invalid MAC",
       "no_modules": "No module: enter at least one MAC"
     },
@@ -110,6 +110,16 @@
     "binary_sensor": {
       "connection": {
         "name": "CallMe connection"
+      }
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Settings",
+        "data": {
+          "switch_delay": "Wait after switching gate"
+        }
       }
     }
   }

@@ -35,7 +35,7 @@
     "error": {
       "invalid_auth": "Credenziali rifiutate",
       "cannot_connect": "Connessione al server SIP fallita",
-      "cloud": "Il cloud Urmet non ha restituito l'account SIP: controlla email e password o usa l'inserimento manuale",
+      "cloud": "Il cloud Urmet non ha restituito l'account SIP: {detail}",
       "invalid_mac": "MAC non valido",
       "no_modules": "Nessun modulo: inserisci almeno un MAC"
     },
@@ -110,6 +110,16 @@
     "binary_sensor": {
       "connection": {
         "name": "Connessione CallMe"
+      }
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Impostazioni",
+        "data": {
+          "switch_delay": "Attesa dopo il cambio cancello"
+        }
       }
     }
   }

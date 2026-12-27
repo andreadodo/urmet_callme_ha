@@ -6,7 +6,7 @@ import json
 from urllib.parse import urljoin
 
 BASE = "https://www.cloud.urmet.com/"
-HEADERS = {"User-Agent": "callme/4.7.1-1 Android/33"}
+HEADERS = {"User-Agent": "Urmet CallMe/4.7.1-1 Android/33"}
 _STATIC_KEY = bytes([25, 34, 242, 185, 102, 22, 241, 144, 0, 255, 255, 169, 97, 68, 79, 139,
                      229, 63, 246, 35, 155, 215, 224, 116, 202, 127, 236, 71, 55, 175, 192, 232])
 
@@ -36,42 +36,66 @@ def parse_sip_data(body: str) -> tuple[str, str, str]:
         raise CloudError("dati SIP del cloud non riconosciuti") from err
 
 
-async def _request(session, method: str, url: str, cookies: dict, data=None) -> tuple[int, str]:
-    """Segue i redirect a mano e rinvia i cookie senza virgolette né codifiche.
+async def _request(session, method: str, url: str, jar: dict, app_mode: bool,
+                   data=None) -> tuple[int, str, list[str]]:
+    """Segue i redirect a mano. Ritorna (stato, corpo, stati attraversati).
 
-    La sessione di Urmet contiene '/', '+' e '=': il cookie jar di aiohttp la
-    metterebbe tra virgolette e il server non la riconoscerebbe.
+    app_mode copia l'app Urmet: valgono solo i Set-Cookie della risposta finale, rimandati
+    interi. Altrimenti si accumulano i cookie di tutte le risposte, come un browser.
+    In entrambi i casi niente virgolette: la sessione contiene '/', '+' e '='.
     """
+    trail: list[str] = []
     for _ in range(6):
-        headers = dict(HEADERS)
-        if cookies:
-            headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in cookies.items())
+        headers = list(HEADERS.items())
+        if app_mode:
+            headers += [("Cookie", raw) for raw in jar.values()]
+        elif jar:
+            headers.append(("Cookie", "; ".join(raw.split(";", 1)[0] for raw in jar.values())))
         async with session.request(method, url, headers=headers, data=data,
                                    allow_redirects=False) as resp:
-            for raw in resp.headers.getall("Set-Cookie", []):
-                name, _, value = raw.split(";", 1)[0].partition("=")
-                cookies[name.strip()] = value
-            if resp.status in (301, 302, 303, 307, 308) and "Location" in resp.headers:
+            trail.append(str(resp.status))
+            redirect = resp.status in (301, 302, 303, 307, 308) and "Location" in resp.headers
+            received = resp.headers.getall("Set-Cookie", [])
+            if received and not (app_mode and redirect):
+                if app_mode:
+                    jar.clear()
+                for raw in received:
+                    jar[raw if app_mode else raw.split("=", 1)[0].strip()] = raw
+            if redirect:
                 url = urljoin(url, resp.headers["Location"])
                 if not url.startswith(BASE):
                     raise CloudError("redirect inatteso dal cloud")
                 if resp.status in (301, 302, 303):
                     method, data = "GET", None
                 continue
-            return resp.status, await resp.text()
+            return resp.status, await resp.text(), trail
     raise CloudError("troppi redirect dal cloud")
 
 
 async def fetch_sip_account(session, email: str, password: str) -> tuple[str, str, str]:
     """`session` è una aiohttp.ClientSession con DummyCookieJar."""
-    cookies: dict[str, str] = {}
-    status, _ = await _request(session, "POST", BASE + "tool/index.php", cookies,
-                               {"httpd_username": email, "httpd_password": password})
-    if status >= 400:
-        raise CloudError(f"login rifiutato (HTTP {status})")
-    status, body = await _request(session, "GET",
-                                  BASE + "tool/multiapi/private/userdata/callme-sdk/sipdata", cookies)
-    if status != 200:
-        raise CloudError(f"lettura account SIP fallita (HTTP {status}, cookie: "
-                         f"{', '.join(cookies) or 'nessuno'})")
-    return parse_sip_data(body)
+    email = email.strip()
+    if "@" in email:
+        email = email.lower()      # come fa l'app
+    failures: list[str] = []
+    for app_mode in (True, False):
+        jar: dict[str, str] = {}
+        status, _, login_trail = await _request(
+            session, "POST", BASE + "tool/index.php", jar, app_mode,
+            {"httpd_username": email, "httpd_password": password})
+        if status >= 300:
+            raise CloudError(f"login rifiutato (HTTP {'>'.join(login_trail)})")
+        status, body, trail = await _request(
+            session, "GET", BASE + "tool/multiapi/private/userdata/callme-sdk/sipdata",
+            jar, app_mode)
+        names = ", ".join(sorted({raw.split("=", 1)[0] for raw in jar.values()})) or "nessuno"
+        where = f"login {'>'.join(login_trail)}, dati {'>'.join(trail)}, cookie {names}"
+        if status != 200:
+            failures.append(where)
+            continue
+        try:
+            return parse_sip_data(body)
+        except CloudError as err:
+            start = "HTML" if body.lstrip().startswith("<") else "non HTML"
+            failures.append(f"{err} ({where}, {len(body)} caratteri, {start})")
+    raise CloudError("; ".join(failures))

@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "custom_components"
 from lib.client import MAIN, STAIRS, CallMeClient  # noqa: E402
 from lib.cloud import _STATIC_KEY, parse_sip_data  # noqa: E402
 from lib.media import SUITE, new_key, parse_sdp  # noqa: E402
-from lib.sip import AuthError, SipClient, build, make_ha1, md5, read_message  # noqa: E402
+from lib.sip import AuthError, SipClient, SipError, build, make_ha1, md5, read_message  # noqa: E402
 
 USER, PASSWORD, DOMAIN = "cfwTEST", "segreta", "sip.urmet.com"
 MAC, MACU = "00:1E:E0:AA:BB:CC", "00_1E_E0_AA_BB_CC"
@@ -27,6 +27,7 @@ log, acks, events = [], [], []
 class Server:
     writer = None
     ffmpeg = None
+    video_delay = 0
 
     async def handle(self, reader, writer):
         self.writer = writer
@@ -93,8 +94,8 @@ class Server:
                                 ("Content-Type", "application/sdp")], sdp.encode())
             self.stop_video()
             self.ffmpeg = subprocess.Popen(
-                ["ffmpeg", "-loglevel", "error", "-re", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=10",
-                 "-t", "30", "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-g", "10",
+                ["sh", "-c", 'sleep "$0"; exec "$@"', str(self.video_delay), "ffmpeg", "-loglevel", "error", "-re", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=10",
+                 "-t", "30", "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-g", "1000",
                  "-bsf:v", "dump_extra", "-payload_type", "97", "-f", "rtp",
                  "-srtp_out_suite", SUITE, "-srtp_out_params", key,
                  f"srtp://127.0.0.1:{video.port}?pkt_size=600"], stdout=subprocess.DEVNULL)
@@ -171,13 +172,13 @@ async def main():
         print("ok  campanello / annullamento")
 
         def digits():
-            return [r[3].split()[0][-1] for r in requests("INFO")]
+            return [r[3].split()[0][-1] for r in requests("INFO") if r[3].startswith("Signal=")]
 
         # cancello principale: 1
         log.clear()
         await client.open_panel(MAC, MAIN)
         fake.stop_video()
-        info = requests("INFO")[-1]
+        info = [r for r in requests("INFO") if r[3].startswith("Signal=")][-1]
         assert digits() == ["1"] and "192.0.2.1:5000" in info[2]
         assert info[4].all("route") == ["<sip:b.example;lr>", "<sips:a.example;lr>"]
         assert requests("BYE") and acks and client.call is None
@@ -189,6 +190,36 @@ async def main():
         fake.stop_video()
         assert digits() == ["3", "1"] and len(requests("BYE")) == 1
         print("ok  apri cancello scala (3, 1)")
+
+        # il video parte in ritardo: il "3" deve aspettarlo, l'"1" aspetta il cambio
+        log.clear()
+        fake.video_delay = 2
+        stamps = []
+        send = client._send
+
+        async def timed(call, digit):
+            await send(call, digit)
+            stamps.append((digit, asyncio.get_running_loop().time() - call.started, call.media_seen.is_set()))
+
+        client._send = timed
+        await client.open_panel(MAC, STAIRS)
+        fake.stop_video()
+        assert [s[0] for s in stamps] == ["3", "1"] and all(s[2] for s in stamps)
+        assert stamps[0][1] >= 3 and stamps[1][1] - stamps[0][1] >= client.switch_delay
+        print(f"ok  attende il video prima del 3 ({stamps[0][1]:.1f} s) e il cambio prima dell'1")
+
+        # senza video non si cambia cancello (si aprirebbe quello sbagliato)
+        log.clear()
+        fake.video_delay = 60
+        try:
+            await client.open_panel(MAC, STAIRS)
+            raise AssertionError("comando inviato senza video")
+        except SipError:
+            pass
+        fake.stop_video()
+        fake.video_delay, client._send = 0, send
+        assert not digits() and requests("BYE") and client.call is None
+        print("ok  senza video non apre il cancello sbagliato")
 
         # videochiamata dal vivo, cambio telecamera, apertura dentro la chiamata
         log.clear()

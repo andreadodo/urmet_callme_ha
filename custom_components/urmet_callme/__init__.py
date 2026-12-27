@@ -8,9 +8,9 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.util.ssl import get_default_context
 
-from .const import (CONF_DOMAIN, CONF_HA1, CONF_INSTANCE, CONF_MODULES, CONF_USERNAME,
-                    EVENT_RING)
-from .lib.client import CallMeClient
+from .const import (CONF_DOMAIN, CONF_HA1, CONF_INSTANCE, CONF_MODULES, CONF_SWITCH_DELAY,
+                    CONF_USERNAME, EVENT_RING)
+from .lib.client import SWITCH_DELAY, CallMeClient
 from .lib.sip import AuthError, SipClient, SipError
 
 PLATFORMS = [Platform.BINARY_SENSOR, Platform.BUTTON, Platform.CAMERA, Platform.EVENT,
@@ -23,7 +23,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: CallMeConfigEntry) -> bo
     sip = SipClient(entry.data[CONF_USERNAME], entry.data[CONF_HA1],
                     domain=entry.data[CONF_DOMAIN], ssl_context=get_default_context(),
                     instance_id=entry.data[CONF_INSTANCE])
-    client = CallMeClient(sip, entry.data[CONF_MODULES], get_ffmpeg_manager(hass).binary)
+    client = CallMeClient(sip, entry.data[CONF_MODULES], get_ffmpeg_manager(hass).binary,
+                          entry.options.get(CONF_SWITCH_DELAY, SWITCH_DELAY))
     try:
         await client.start()
     except AuthError as err:
@@ -43,7 +44,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: CallMeConfigEntry) -> bo
     entry.runtime_data = client
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     client.start_periodic_refresh()
+    entry.async_on_unload(entry.add_update_listener(async_reload_entry))
     return True
+
+
+async def async_reload_entry(hass: HomeAssistant, entry: CallMeConfigEntry) -> None:
+    await hass.config_entries.async_reload(entry.entry_id)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: CallMeConfigEntry) -> bool:

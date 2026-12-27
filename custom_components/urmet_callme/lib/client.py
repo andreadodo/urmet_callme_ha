@@ -8,7 +8,7 @@ import re
 import time
 from dataclasses import dataclass, field
 
-from .media import SUITE, MediaSession, parse_sdp, stream_video
+from .media import SUITE, MediaSession, VideoStats, parse_sdp, stream_video
 from .sip import ALLOW, Dialog, Message, SipClient, SipError, tag_of, token, uri_of, user_of
 
 _LOGGER = logging.getLogger(__name__)
@@ -16,6 +16,13 @@ _LOGGER = logging.getLogger(__name__)
 DOOR, GATE, NEXT_CAMERA = "1", "2", "3"
 MAIN, STAIRS = 0, 1          # posti esterni: l'autoaccensione parte sempre dal principale
 VIEW_SECONDS = 60
+# Il modulo inizia a mandare video circa 2 s dopo la risposta: un tono inviato prima va perso
+MEDIA_TIMEOUT = 8       # s di attesa del video dopo l'autoaccensione
+SETTLE = 1.0            # s tra il primo pacchetto video e il cambio telecamera
+OPEN_DELAY = 1.5        # s tra la risposta del modulo e l'apertura senza cambio
+SWITCH_DELAY = 3.0      # s dopo il "3" (cambio telecamera) prima di un altro comando
+FAST_UPDATE = ('<?xml version="1.0" encoding="utf-8" ?><media_control><vc_primitive><to_encoder>'
+               "<picture_fast_update></picture_fast_update></to_encoder></vc_primitive></media_control>")
 _MAC_USER = re.compile(r"^(?:[0-9A-Fa-f]{2}_){5}[0-9A-Fa-f]{2}$")
 
 
@@ -52,13 +59,18 @@ class Call:
     ready_at: float = 0.0
     deadline: float = 0.0
     frame: bytes | None = None
+    started: float = 0.0
+    has_video: bool = False
+    settled: bool = False
+    stats: VideoStats = field(default_factory=VideoStats)
+    media_seen: asyncio.Event = field(default_factory=asyncio.Event)
     tasks: list = field(default_factory=list)
 
 
 class CallMeClient:
     def __init__(self, sip: SipClient, modules: dict[str, str] | None = None,
-                 ffmpeg: str = "ffmpeg") -> None:
-        self.sip, self.ffmpeg = sip, ffmpeg
+                 ffmpeg: str = "ffmpeg", switch_delay: float = SWITCH_DELAY) -> None:
+        self.sip, self.ffmpeg, self.switch_delay = sip, ffmpeg, switch_delay
         self.modules = {m: Module(m, n) for m, n in (modules or {}).items()}
         self.rings: dict[str, Ring] = {}          # per Call-ID
         self.listeners: list = []                 # callback(evento, mac, dati)
@@ -219,6 +231,7 @@ class CallMeClient:
     async def _start(self, mac: str, ring: Ring | None = None) -> Call:
         loop = asyncio.get_running_loop()
         media = MediaSession()
+        begin = loop.time()
         try:
             if ring:
                 dialog = await self._answer(ring, media)
@@ -230,6 +243,12 @@ class CallMeClient:
                     try:
                         dialog, remote = await self._dial(mac, media)
                         break
+                    except ConnectionError:
+                        if attempt == 2:
+                            raise
+                        media.close()
+                        media = MediaSession()
+                        await self.sip.wait_registered(15)
                     except SipError:
                         # appena chiusa una chiamata il modulo può essere ancora occupato
                         if attempt == 2 or loop.time() - self._closed_at > 5:
@@ -241,17 +260,39 @@ class CallMeClient:
             media.close()
             raise
         call = self.call = Call(mac, dialog, media, None if ring else MAIN,
-                                ready_at=loop.time() + 1.5, deadline=loop.time() + VIEW_SECONDS)
+                                deadline=loop.time() + VIEW_SECONDS, started=loop.time())
+        _LOGGER.info("Chiamata con il modulo stabilita in %.1f s", loop.time() - begin)
         video = next((m for m in remote if m.kind == "video" and m.port and SUITE in m.crypto), None)
         if video:
+            call.has_video = True
+
             def on_frame(jpeg: bytes) -> None:
+                if not call.stats.frames:
+                    _LOGGER.info("Primo fotogramma dopo %.1f s", loop.time() - call.started)
+                call.stats.frames += 1
                 call.frame = self.last_frames[mac] = jpeg
 
-            call.tasks.append(self.sip.spawn(
-                stream_video(media, video.crypto[SUITE][1], self.ffmpeg, on_frame)))
+            call.tasks.append(self.sip.spawn(stream_video(
+                media, video.crypto[SUITE][1], self.ffmpeg, on_frame, call.stats, call.media_seen)))
+            call.tasks.append(self.sip.spawn(self._ask_keyframes(call)))
         call.tasks.append(self.sip.spawn(self._watch(call)))
         self._emit("view", mac)
         return call
+
+    async def _keyframe(self, call: Call) -> None:
+        try:
+            await self.sip.in_dialog(call.dialog, "INFO", FAST_UPDATE.encode(),
+                                     "application/media_control+xml")
+        except (SipError, OSError, asyncio.TimeoutError) as err:
+            _LOGGER.debug("Richiesta fotogramma chiave fallita: %s", err)
+
+    async def _ask_keyframes(self, call: Call) -> None:
+        """Senza fotogramma chiave non si decodifica nulla: lo chiede finché non arriva."""
+        for _ in range(5):
+            await asyncio.sleep(2.5)
+            if call.stats.frames or call.dialog.ended.is_set():
+                return
+            await self._keyframe(call)
 
     async def _watch(self, call: Call) -> None:
         """Chiude quando scade il tempo o quando chiude il modulo."""
@@ -268,6 +309,10 @@ class CallMeClient:
         if self.call is not call:
             return
         self.call = None
+        if call.has_video and not call.stats.frames and \
+                asyncio.get_running_loop().time() - call.started > 4:
+            _LOGGER.warning("Nessuna immagine: %d pacchetti video ricevuti, %d decifrati",
+                            call.stats.packets, call.stats.decrypted)
         for task in call.tasks:
             if task is not asyncio.current_task():
                 task.cancel()
@@ -285,6 +330,19 @@ class CallMeClient:
 
     async def _send(self, call: Call, digit: str) -> None:
         loop = asyncio.get_running_loop()
+        if digit != NEXT_CAMERA:
+            # l'apertura sul posto esterno di partenza non ha bisogno del video
+            if not call.settled:
+                await asyncio.sleep(max(0, call.started + OPEN_DELAY - loop.time()))
+        elif not call.settled:
+            try:
+                await asyncio.wait_for(call.media_seen.wait(),
+                                       max(0, call.started + MEDIA_TIMEOUT - loop.time()))
+            except asyncio.TimeoutError:
+                raise SipError("il video del modulo non arriva: cambio cancello annullato "
+                               "per non aprire quello sbagliato") from None
+            await asyncio.sleep(SETTLE)
+            call.settled = True
         await asyncio.sleep(max(0, call.ready_at - loop.time()))
         if call.dialog.ended.is_set():
             raise SipError("il modulo ha chiuso la chiamata prima del comando")
@@ -293,7 +351,10 @@ class CallMeClient:
             "application/dtmf-relay", [("mac", call.mac)])
         if status != 200:
             raise SipError(f"comando rifiutato ({status})")
-        call.ready_at = loop.time() + 1.5
+        _LOGGER.info("Comando %s inviato %.1f s dopo l'inizio", digit, loop.time() - call.started)
+        call.ready_at = loop.time() + (self.switch_delay if digit == NEXT_CAMERA else 1.0)
+        if digit == NEXT_CAMERA and call.has_video:
+            call.tasks.append(self.sip.spawn(self._keyframe(call)))
         call.deadline = loop.time() + VIEW_SECONDS
 
     async def _select(self, mac: str, panel: int) -> tuple[Call, bool]:
@@ -350,7 +411,7 @@ class CallMeClient:
             try:
                 await self._send(call, DOOR)
                 self._emit("opened", mac, {"panel": panel})
-                await asyncio.sleep(1)
+                await asyncio.sleep(0.5)
             finally:
                 if new:
                     await self._end(call)
@@ -369,7 +430,7 @@ class CallMeClient:
             try:
                 await self._send(call, digit)
                 self._emit("opened", mac, {"panel": None})
-                await asyncio.sleep(1)
+                await asyncio.sleep(0.5)
             finally:
                 if new:
                     await self._end(call)
@@ -387,7 +448,7 @@ class CallMeClient:
                 call, new = await self._start(mac), True
             try:
                 await self._send(call, digit)
-                await asyncio.sleep(1)
+                await asyncio.sleep(0.5)
             finally:
                 if new:
                     await self._end(call)

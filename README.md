@@ -51,9 +51,24 @@ Controlla gli ID delle entità (dipendono dal nome del modulo).
           - button.citofono_apri_cancello_scala
           - button.citofono_apri_a_chi_suona
 
-## Aggiornamento dalla 0.1
-Sostituisci la cartella `custom_components/urmet_callme` e riavvia. La vecchia entità videocamera
-resta "non disponibile": puoi eliminarla. Non serve riconfigurare.
+## Aggiornamento alla 0.3
+Sostituisci la cartella `custom_components/urmet_callme` e riavvia. Non serve riconfigurare.
+
+- Immagine: `ffmpeg` scartava il primo fotogramma chiave; ora viene chiesto di nuovo se non arriva.
+- Tempi indicativi: cancello principale 4-5 s, scala circa 9 s; a videochiamata già aperta 1 s.
+- Cancello scala: il tono `3` parte solo dopo che il video è arrivato. Senza video il comando
+  viene annullato, per non aprire il cancello principale.
+- Se la connessione al server è caduta, il comando se ne accorge dopo 6 s e si ricollega.
+- Login cloud: email in minuscolo, stessa identificazione dell'app, motivo dell'errore a schermo.
+
+Se dopo il cambio si apre ancora il cancello sbagliato: **Configura** → *Attesa dopo il cambio
+cancello* (predefinita 3 s).
+
+Per vedere i tempi nel registro, in `configuration.yaml`:
+
+    logger:
+      logs:
+        custom_components.urmet_callme: info
 
 ## Prima prova da PC (consigliata)
 Serve Python 3.11+ con `cryptography` (e `ffmpeg` per il fermo immagine).
@@ -87,9 +102,9 @@ Al posto di `--ask-password` puoi usare `--ulinphonerc percorso/.ulinphonerc` (i
           message: "Suonano a {{ trigger.event.data.name }}"
 
 ## Limiti e stato
-- Verificati sull'impianto (0.1): configurazione manuale, campanello, ultima chiamata persa.
-- Nuovi in 0.2 e provati solo contro il finto server: video, cambio telecamera, pulsanti,
-  correzione del login cloud.
+- Verificati sull'impianto: configurazione manuale, campanello, ultima chiamata persa.
+- Le correzioni della 0.3 (video, cambio cancello, login cloud) sono provate solo contro un finto
+  server.
 - Si presume che l'autoaccensione parta sempre dal cancello principale.
 - Il modulo gestisce una chiamata alla volta: se è occupato il comando fallisce.
 - Urmet può cambiare il servizio in qualsiasi momento.

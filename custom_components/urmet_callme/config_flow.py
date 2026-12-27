@@ -7,14 +7,17 @@ import uuid
 import aiohttp
 import voluptuous as vol
 
-from homeassistant.config_entries import ConfigFlow
+from homeassistant.config_entries import ConfigFlow, OptionsFlow
+from homeassistant.core import callback
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
-from homeassistant.helpers.selector import TextSelector, TextSelectorConfig, TextSelectorType
+from homeassistant.helpers.selector import (NumberSelector, NumberSelectorConfig, TextSelector,
+                                            TextSelectorConfig, TextSelectorType)
 from homeassistant.util.ssl import get_default_context
 
 from .const import (CONF_DOMAIN, CONF_EMAIL, CONF_EXTRA_MACS, CONF_HA1, CONF_INSTANCE,
-                    CONF_MODULES, CONF_PASSWORD, CONF_USERNAME, DEFAULT_DOMAIN, DOMAIN)
-from .lib.client import CallMeClient, normalize_mac
+                    CONF_MODULES, CONF_PASSWORD, CONF_SWITCH_DELAY, CONF_USERNAME, DEFAULT_DOMAIN,
+                    DOMAIN)
+from .lib.client import SWITCH_DELAY, CallMeClient, normalize_mac
 from .lib.cloud import CloudError, fetch_sip_account
 from .lib.sip import AuthError, SipClient, SipError, make_ha1
 
@@ -29,6 +32,11 @@ class CallMeConfigFlow(ConfigFlow, domain=DOMAIN):
         self._data: dict = {}
         self._found: dict[str, str] = {}
 
+    @staticmethod
+    @callback
+    def async_get_options_flow(config_entry):
+        return CallMeOptionsFlow()
+
     async def async_step_user(self, user_input=None):
         return self.async_show_menu(step_id="user", menu_options=["cloud", "manual"])
 
@@ -36,7 +44,7 @@ class CallMeConfigFlow(ConfigFlow, domain=DOMAIN):
         return await self.async_step_user()
 
     async def async_step_cloud(self, user_input=None):
-        errors = {}
+        errors, detail = {}, {"detail": ""}
         if user_input:
             try:
                 session = async_create_clientsession(self.hass,
@@ -49,10 +57,12 @@ class CallMeConfigFlow(ConfigFlow, domain=DOMAIN):
             except CloudError as err:
                 _LOGGER.warning("Cloud Urmet: %s", err)
                 errors["base"] = "cloud"
+                detail["detail"] = str(err)
             except (SipError, OSError, asyncio.TimeoutError, aiohttp.ClientError) as err:
                 _LOGGER.warning("Connessione fallita: %s", err)
                 errors["base"] = "cannot_connect"
-        return self.async_show_form(step_id="cloud", errors=errors, data_schema=vol.Schema({
+        return self.async_show_form(step_id="cloud", errors=errors,
+                                    description_placeholders=detail, data_schema=vol.Schema({
             vol.Required(CONF_EMAIL): str, vol.Required(CONF_PASSWORD): SECRET}))
 
     async def async_step_manual(self, user_input=None):
@@ -118,3 +128,13 @@ class CallMeConfigFlow(ConfigFlow, domain=DOMAIN):
         return self.async_show_form(
             step_id="modules", errors=errors, description_placeholders={"found": found},
             data_schema=vol.Schema({vol.Optional(CONF_EXTRA_MACS, default=""): str}))
+
+
+class CallMeOptionsFlow(OptionsFlow):
+    async def async_step_init(self, user_input=None):
+        if user_input is not None:
+            return self.async_create_entry(data=user_input)
+        current = self.config_entry.options.get(CONF_SWITCH_DELAY, SWITCH_DELAY)
+        return self.async_show_form(step_id="init", data_schema=vol.Schema({
+            vol.Required(CONF_SWITCH_DELAY, default=current): NumberSelector(
+                NumberSelectorConfig(min=1, max=10, step=0.5, unit_of_measurement="s"))}))

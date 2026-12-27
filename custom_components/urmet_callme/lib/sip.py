@@ -15,6 +15,7 @@ _LOGGER = logging.getLogger(__name__)
 USER_AGENT = "UrmetCallForwarding-Android/4.7.1-1"
 KEEPALIVE = 30
 REGISTER_EXPIRES = 600
+FIRST_REPLY = 6      # s: senza alcuna risposta a un INVITE la connessione è morta
 ALLOW = "INVITE, ACK, CANCEL, OPTIONS, BYE, MESSAGE, INFO"
 
 _COMPACT = {"v": "via", "f": "from", "t": "to", "i": "call-id", "m": "contact",
@@ -154,6 +155,7 @@ class Dialog:
     routes: list[str]
     cseq: int
     ended: asyncio.Event = field(default_factory=asyncio.Event)
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)   # un CSeq per volta
 
 
 class SipClient:
@@ -325,6 +327,13 @@ class SipClient:
 
     # ---- invio ---------------------------------------------------------
 
+    def reconnect(self) -> None:
+        """Butta la connessione TLS: il ciclo principale ne apre una nuova."""
+        _LOGGER.warning("Connessione SIP inattiva, mi ricollego")
+        self._set_state(False)
+        if self._writer:
+            self._writer.close()
+
     def send_raw(self, data: bytes) -> None:
         if not self._writer or self._writer.is_closing():
             raise ConnectionError("non connesso")
@@ -369,7 +378,15 @@ class SipClient:
                 provisional = False
                 try:
                     while True:
-                        response = await asyncio.wait_for(queue.get(), timeout)
+                        first = method == "INVITE" and not provisional
+                        try:
+                            response = await asyncio.wait_for(
+                                queue.get(), min(timeout, FIRST_REPLY) if first else timeout)
+                        except asyncio.TimeoutError:
+                            if first:
+                                self.reconnect()
+                                raise ConnectionError("il server SIP non risponde") from None
+                            raise
                         if response is None:
                             raise ConnectionError("connessione persa")
                         if response.status >= 200:
@@ -442,9 +459,10 @@ class SipClient:
                    *[("Route", r) for r in dialog.routes], *(extra or [])]
         if content_type:
             headers.append(("Content-Type", content_type))
-        response, _, dialog.cseq = await self.request(
-            method, dialog.target, headers, body, call_id=dialog.call_id,
-            cseq=dialog.cseq + 1, timeout=10)
+        async with dialog.lock:
+            response, _, dialog.cseq = await self.request(
+                method, dialog.target, headers, body, call_id=dialog.call_id,
+                cseq=dialog.cseq + 1, timeout=10)
         return response.status
 
     async def hangup(self, dialog: Dialog) -> None:
