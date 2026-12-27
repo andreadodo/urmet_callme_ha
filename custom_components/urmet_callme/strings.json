@@ -72,7 +72,19 @@
         "name": "End video call"
       },
       "gate": {
-        "name": "Command 2"
+        "name": "Debug DTMF 2 (open gate)"
+      },
+      "open_both": {
+        "name": "Open both gates"
+      },
+      "dtmf_door": {
+        "name": "Debug DTMF 1 (open door)"
+      },
+      "dtmf_next_camera": {
+        "name": "Debug DTMF 3 (next camera)"
+      },
+      "dtmf_audio": {
+        "name": "Debug DTMF 4 (open audio channel)"
       }
     },
     "event": {

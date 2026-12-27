@@ -13,7 +13,7 @@ from .sip import ALLOW, Dialog, Message, SipClient, SipError, tag_of, token, uri
 
 _LOGGER = logging.getLogger(__name__)
 
-DOOR, GATE, NEXT_CAMERA = "1", "2", "3"
+DOOR, GATE, NEXT_CAMERA, OPEN_AUDIO = "1", "2", "3", "4"
 MAIN, STAIRS = 0, 1          # posti esterni: l'autoaccensione parte sempre dal principale
 VIEW_SECONDS = 60
 # Il modulo inizia a mandare video circa 2 s dopo la risposta: un tono inviato prima va perso
@@ -328,7 +328,7 @@ class CallMeClient:
         if ring := self.ringing(mac):
             await self._end(await self._start(mac, ring))
 
-    async def _send(self, call: Call, digit: str) -> None:
+    async def _send(self, call: Call, digit: str, require_video: bool = True) -> None:
         loop = asyncio.get_running_loop()
         if digit != NEXT_CAMERA:
             # l'apertura sul posto esterno di partenza non ha bisogno del video
@@ -339,10 +339,12 @@ class CallMeClient:
                 await asyncio.wait_for(call.media_seen.wait(),
                                        max(0, call.started + MEDIA_TIMEOUT - loop.time()))
             except asyncio.TimeoutError:
-                raise SipError("il video del modulo non arriva: cambio cancello annullato "
-                               "per non aprire quello sbagliato") from None
-            await asyncio.sleep(SETTLE)
-            call.settled = True
+                if require_video:
+                    raise SipError("il video del modulo non arriva: cambio cancello annullato "
+                                   "per non aprire quello sbagliato") from None
+            else:
+                await asyncio.sleep(SETTLE)
+                call.settled = True
         await asyncio.sleep(max(0, call.ready_at - loop.time()))
         if call.dialog.ended.is_set():
             raise SipError("il modulo ha chiuso la chiamata prima del comando")
@@ -360,7 +362,7 @@ class CallMeClient:
     async def _select(self, mac: str, panel: int) -> tuple[Call, bool]:
         """Porta la chiamata sul posto esterno richiesto. Il bool dice se è nuova."""
         call, new = self.call, False
-        if call and (call.mac != mac or call.panel is None):
+        if call and (call.mac != mac or call.panel is None or call.dialog.ended.is_set()):
             await self._end(call)
             call = None
         if not call:
@@ -416,7 +418,7 @@ class CallMeClient:
                 if new:
                     await self._end(call)
 
-    async def open_caller(self, mac: str, digit: str = DOOR) -> None:
+    async def open_caller(self, mac: str) -> None:
         """Apre a chi ha suonato (o nella videochiamata aperta rispondendo)."""
         mac = normalize_mac(mac)
         async with self._lock:
@@ -428,30 +430,49 @@ class CallMeClient:
                     await self._end(call)
                 call, new = await self._start(mac, ring), True
             try:
-                await self._send(call, digit)
+                await self._send(call, DOOR)
                 self._emit("opened", mac, {"panel": None})
                 await asyncio.sleep(0.5)
             finally:
                 if new:
                     await self._end(call)
 
-    async def command(self, mac: str, digit: str) -> None:
-        """Comando generico (es. '2') nella chiamata attiva o in una nuova."""
+    async def open_both(self, mac: str) -> None:
+        """Apre il principale e poi la scala, nella stessa chiamata se il modulo la tiene aperta."""
         mac = normalize_mac(mac)
-        if self.ringing(mac):
-            return await self.open_caller(mac, digit)
         async with self._lock:
-            call, new = self.call, False
-            if not call or call.mac != mac:
-                if call:
-                    await self._end(call)
-                call, new = await self._start(mac), True
+            created, opened = False, []
             try:
-                await self._send(call, digit)
+                for panel in (MAIN, STAIRS):
+                    call, new = await self._select(mac, panel)
+                    created = created or new
+                    await self._send(call, DOOR)
+                    opened.append(panel)
+                    self._emit("opened", mac, {"panel": panel})
                 await asyncio.sleep(0.5)
+            except (SipError, OSError, asyncio.TimeoutError) as err:
+                if opened:
+                    raise SipError(f"aperto solo il cancello principale: {err}") from err
+                raise
             finally:
-                if new:
-                    await self._end(call)
+                if created and self.call:
+                    await self._end(self.call)
+
+    async def debug_dtmf(self, mac: str, digit: str) -> None:
+        """Invia un tono qualsiasi e lascia aperta la chiamata, per vederne l'effetto."""
+        mac = normalize_mac(mac)
+        async with self._lock:
+            call = self.call
+            if call and (call.mac != mac or call.dialog.ended.is_set()):
+                await self._end(call)
+                call = None
+            if not call:
+                call = await self._start(mac, self.ringing(mac))
+            _LOGGER.info("Debug: invio il tono %s", digit)
+            await self._send(call, digit, require_video=False)
+            if digit == NEXT_CAMERA and call.panel is not None:
+                call.panel = STAIRS if call.panel == MAIN else MAIN
+            self._emit("view", mac)
 
     async def close_view(self) -> None:
         async with self._lock:

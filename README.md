@@ -13,6 +13,7 @@ Per ogni modulo:
 |---|---|
 | Evento **Campanello** | `ring` / `ring_end` |
 | **Apri cancello principale** / **Apri cancello scala** | apre direttamente quel cancello, anche mentre suona |
+| **Apri entrambi i cancelli** | apre il principale, cambia telecamera e apre la scala |
 | **Apri a chi suona** | risponde e apre il posto esterno che ha chiamato |
 | **Guarda cancello principale** / **scala** | autoaccensione con video dal vivo |
 | **Guarda chi suona** | risponde allo squillo e mostra il video |
@@ -21,7 +22,7 @@ Per ogni modulo:
 | **Videocamera** | video della chiamata attiva, a riposo l'ultimo fotogramma |
 | **Inquadratura** | spenta / principale / scala / chi suona |
 | **Ultima chiamata persa** | dal modulo, aggiornata ogni 15 minuti |
-| **Comando 2** | tono `2` (pulsante "cancello" dell'app), disabilitato di default |
+| **Debug DTMF 1 / 2 / 3 / 4** | toni grezzi (porta, cancello, prossima telecamera, canale audio), disabilitati di default |
 
 La videocamera non chiama mai da sola. Se un modulo non ha il cancello scala, disabilita quelle entità.
 Non c'è audio.
@@ -69,6 +70,12 @@ Per vedere i tempi nel registro, in `configuration.yaml`:
     logger:
       logs:
         custom_components.urmet_callme: info
+
+## Pulsanti di debug (0.4)
+Si abilitano dalla pagina del dispositivo (sezione Diagnostica, entità disabilitate). Inviano il
+tono nella videochiamata aperta; se non ce n'è una la aprono (o rispondono allo squillo) e la
+lasciano aperta, così si vede l'effetto. Si chiude con **Chiudi videochiamata** o dopo 60 s.
+**I toni 1 e 2 possono aprire davvero.** Il tono 4 non fa sentire nulla: l'integrazione non ha audio.
 
 ## Prima prova da PC (consigliata)
 Serve Python 3.11+ con `cryptography` (e `ffmpeg` per il fermo immagine).

@@ -72,7 +72,19 @@
         "name": "Chiudi videochiamata"
       },
       "gate": {
-        "name": "Comando 2"
+        "name": "Debug DTMF 2 (apri cancello)"
+      },
+      "open_both": {
+        "name": "Apri entrambi i cancelli"
+      },
+      "dtmf_door": {
+        "name": "Debug DTMF 1 (apri porta)"
+      },
+      "dtmf_next_camera": {
+        "name": "Debug DTMF 3 (prossima telecamera)"
+      },
+      "dtmf_audio": {
+        "name": "Debug DTMF 4 (apri canale audio)"
       }
     },
     "event": {

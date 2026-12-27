@@ -191,6 +191,22 @@ async def main():
         assert digits() == ["3", "1"] and len(requests("BYE")) == 1
         print("ok  apri cancello scala (3, 1)")
 
+        log.clear()
+        await client.open_both(MAC)
+        fake.stop_video()
+        assert digits() == ["1", "3", "1"] and len(requests("INVITE")) == 1
+        assert len(requests("BYE")) == 1 and client.call is None
+        print("ok  apri entrambi i cancelli (1, 3, 1)")
+
+        log.clear()
+        for digit in "1234":
+            await client.debug_dtmf(MAC, digit)
+        assert digits() == ["1", "2", "3", "4"] and len(requests("INVITE")) == 1
+        assert client.call and client.call.panel == STAIRS and not requests("BYE")
+        await client.close_view()
+        fake.stop_video()
+        print("ok  toni di debug nella stessa chiamata")
+
         # il video parte in ritardo: il "3" deve aspettarlo, l'"1" aspetta il cambio
         log.clear()
         fake.video_delay = 2
